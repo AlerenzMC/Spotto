@@ -13,6 +13,9 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,800&display=swap">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -28,15 +31,18 @@
 
   <nav class="tabbar" id="tabbar">
     <a href="#/scan" data-tab="scan">
-      <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
-      <span>Scansiona</span>
+      <svg viewBox="0 0 24 24"><path d="M4 11l8-6 8 6v9h-5v-5H9v5H4z"/></svg>
+      <span>Home</span>
     </a>
     <a href="#/garage" data-tab="garage">
       <svg viewBox="0 0 24 24"><path d="M3 10l9-6 9 6v10H3z"/><path d="M7 20v-6h10v6"/></svg>
       <span>Garage</span>
     </a>
+    <button class="shutter" id="shutterBtn" aria-label="Scatta una foto">
+      <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
+    </button>
     <a href="#/dex" data-tab="dex">
-      <svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/></svg>
+      <svg viewBox="0 0 24 24"><rect x="4" y="3" width="11" height="15" rx="2"/><path d="M9 21h9a2 2 0 002-2V7"/></svg>
       <span>Dex</span>
     </a>
     <a href="#/profile" data-tab="profile">
@@ -46,7 +52,7 @@
   </nav>
 
   <input type="file" accept="image/*" capture="environment" id="cameraInput" hidden>
-  <input type="file" accept="image/*" id="galleryInput" hidden>
+  <input type="file" accept="image/*" id="galleryInput" multiple hidden>
   <input type="file" accept="application/json,.json" id="importInput" hidden>
 
   <div id="overlay"></div>

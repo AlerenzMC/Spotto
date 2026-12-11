@@ -223,12 +223,19 @@ Criteri per la rarità (quanto è difficile avvistarla per strada in Europa, con
 - leggendario: hypercar, auto in pochissimi esemplari o icone da asta (es. Ferrari F40, Pagani, Bugatti, McLaren F1, Ferrari 250)
 Usa numeri, non stringhe, per i campi numerici. Se un dato non è noto metti null. Non inventare dettagli che non si possono dedurre.`;
 
-async function callGemini({ apiKey, model, base64, hint }) {
+function buildPrompt(count, hint) {
+  let p = PROMPT;
+  if (count > 1) p += `\n\nTi vengono fornite ${count} foto dello STESSO veicolo da angolazioni o distanze diverse: combina gli indizi di tutte le foto (fari, fanali, badge, cerchi, interni, scritte) per un'unica identificazione più precisa. "confidence" deve riflettere le informazioni di tutte le foto.`;
+  if (hint) p += `\n\nNOTA DELL'UTENTE: secondo l'utente il veicolo è "${hint}". Verifica e, se plausibile, usa questa identificazione.`;
+  return p;
+}
+
+async function callGemini({ apiKey, model, images, hint }) {
   const body = {
     contents: [{
       parts: [
-        { text: PROMPT + (hint ? `\n\nNOTA DELL'UTENTE: secondo l'utente il veicolo è "${hint}". Verifica e, se plausibile, usa questa identificazione.` : '') },
-        { inline_data: { mime_type: 'image/jpeg', data: base64 } },
+        { text: buildPrompt(images.length, hint) },
+        ...images.map(base64 => ({ inline_data: { mime_type: 'image/jpeg', data: base64 } })),
       ],
     }],
     generationConfig: { temperature: 0.2, responseMimeType: 'application/json' },
@@ -279,7 +286,7 @@ async function openRouterModels() {
   return ordered;
 }
 
-async function callOpenRouter({ apiKey, model, dataUrl, hint }) {
+async function callOpenRouter({ apiKey, model, dataUrls, hint }) {
   const r = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}`, 'HTTP-Referer': location.origin, 'X-Title': 'Spotto' },
@@ -289,8 +296,8 @@ async function callOpenRouter({ apiKey, model, dataUrl, hint }) {
       messages: [{
         role: 'user',
         content: [
-          { type: 'text', text: PROMPT + (hint ? `\n\nNOTA DELL'UTENTE: secondo l'utente il veicolo è "${hint}". Verifica e, se plausibile, usa questa identificazione.` : '') },
-          { type: 'image_url', image_url: { url: dataUrl } },
+          { type: 'text', text: buildPrompt(dataUrls.length, hint) },
+          ...dataUrls.map(url => ({ type: 'image_url', image_url: { url } })),
         ],
       }],
     }),
@@ -307,12 +314,12 @@ async function callOpenRouter({ apiKey, model, dataUrl, hint }) {
   return parseJson(text);
 }
 
-async function analyzeOpenRouter(st, dataUrl, hint) {
+async function analyzeOpenRouter(st, dataUrls, hint) {
   const models = st.orModel && st.orModel !== 'auto' ? [st.orModel, ...(await openRouterModels()).filter(m => m !== st.orModel)] : await openRouterModels();
   let lastErr;
   for (const model of models.slice(0, 5)) {
     try {
-      return await callOpenRouter({ apiKey: st.orKey, model, dataUrl, hint });
+      return await callOpenRouter({ apiKey: st.orKey, model, dataUrls, hint });
     } catch (e) {
       lastErr = e;
       if (e.status === 401) throw new Error('Chiave OpenRouter non valida: controllala nel Profilo.');
@@ -324,16 +331,16 @@ async function analyzeOpenRouter(st, dataUrl, hint) {
   throw new Error('I modelli gratuiti sono occupati in questo momento, riprova tra poco. (' + (lastErr?.message || 'errore') + ')');
 }
 
-async function analyze(dataUrl, hint) {
+async function analyze(dataUrls, hint) {
   const st = Settings.get();
   if (st.demo || !activeKey(st)) return demoResult(hint);
-  if (st.provider === 'openrouter') return analyzeOpenRouter(st, dataUrl, hint);
-  const base64 = dataUrl.split(',')[1];
+  if (st.provider === 'openrouter') return analyzeOpenRouter(st, dataUrls, hint);
+  const images = dataUrls.map(u => u.split(',')[1]);
   const tried = [st.model, ...MODEL_FALLBACKS.filter(m => m !== st.model)];
   let lastErr;
   for (const model of tried) {
     try {
-      return await callGemini({ apiKey: st.apiKey, model, base64, hint });
+      return await callGemini({ apiKey: st.apiKey, model, images, hint });
     } catch (e) {
       lastErr = e;
       // Modello inesistente/dismesso o sovraccarico: prova il successivo
@@ -378,40 +385,166 @@ function getLocation() {
   });
 }
 
-/* ---------- Flusso di scansione ---------- */
-const SCAN_MSGS = ['Studio la carrozzeria…', 'Controllo fari e calandra…', 'Confronto con migliaia di modelli…', 'Stimo il valore di mercato…', 'Calcolo la rarità…'];
+/* ---------- Icone ---------- */
+const IC = {
+  camera: '<svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>',
+  gallery: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg>',
+  layers: '<svg viewBox="0 0 24 24"><rect x="7" y="7" width="13" height="13" rx="2"/><path d="M4 16V6a2 2 0 012-2h10"/><path d="M13.5 10.5v6M10.5 13.5h6"/></svg>',
+  x: '<svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  scan: '<svg viewBox="0 0 24 24"><path d="M4 8V5a1 1 0 011-1h3M16 4h3a1 1 0 011 1v3M20 16v3a1 1 0 01-1 1h-3M8 20H5a1 1 0 01-1-1v-3"/><path d="M4 12h16"/></svg>',
+  trophy: '<svg viewBox="0 0 24 24"><path d="M8 4h8v5a4 4 0 01-8 0z"/><path d="M8 6H5a3 3 0 003 4M16 6h3a3 3 0 01-3 4M12 13v4M8 20h8M9 17h6"/></svg>',
+  star: '<svg viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>',
+  pin: '<svg viewBox="0 0 24 24"><path d="M12 21s-7-6.5-7-12a7 7 0 0114 0c0 5.5-7 12-7 12z"/><circle cx="12" cy="9" r="2.5"/></svg>',
+  share: '<svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 13v7h14v-7"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/></svg>',
+  lock: '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg>',
+  bolt: '<svg viewBox="0 0 24 24"><path d="M13 3L5 14h6l-1 7 8-11h-6z"/></svg>',
+  light: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+  warn: '<svg viewBox="0 0 24 24"><path d="M12 3l10 18H2z"/><path d="M12 10v4M12 17.5v.5"/></svg>',
+  nocar: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>',
+  garage: '<svg viewBox="0 0 24 24"><path d="M3 10l9-6 9 6v10H3z"/><path d="M7 20v-6h10v6"/></svg>',
+  plus: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+};
+const CAR_OUTLINE = `<svg class="car-outline" viewBox="0 0 120 46">
+  <path d="M18 37H9a3 3 0 01-3-3v-5c0-2 1-3.5 3-4l12-3 13-9c3-2 6-3 10-3h24c5 0 9 1.5 13 5l9 7 10 2c3 .6 5 3 5 6v4a3 3 0 01-3 3h-6"/>
+  <path d="M36 37h48"/>
+  <circle cx="27" cy="37" r="7.5"/><circle cx="27" cy="37" r="3"/>
+  <circle cx="93" cy="37" r="7.5"/><circle cx="93" cy="37" r="3"/>
+  <path d="M38 21l9-7c2-1.4 4-2 6-2h6v9zM64 12h6c4 0 7 1 10 3.5l6.5 5.5H64z"/>
+  <path d="M100 26h6M8 28h5"/>
+</svg>`;
 
-async function handleFile(file, opts = {}) {
-  if (!file) return;
+/* ---------- Flusso di scansione (anche con più foto) ---------- */
+const SCAN_MSGS = ['Studio la carrozzeria…', 'Controllo fari e calandra…', 'Confronto con migliaia di modelli…', 'Stimo il valore di mercato…', 'Calcolo la rarità…'];
+const MAX_PHOTOS = 4;
+let draft = null; // { photos: [{ full, thumb }], replaceId?, hint? } — scansione in preparazione
+
+function needKey() {
   const st = Settings.get();
-  if (!activeKey(st) && !st.demo) { openKeySheet(); return; }
-  let img;
-  try { img = await loadImage(file); } catch (e) { toast(e.message); return; }
-  const full = resize(img, 1280, 0.82);
-  await runScan({ full, thumb: resize(img, 420, 0.72), ...opts });
+  if (!activeKey(st) && !st.demo) { openKeySheet(); return true; }
+  return false;
 }
 
-async function runScan({ full, thumb, hint, replaceId }) {
+async function filesToPhotos(files) {
+  const out = [];
+  for (const f of files) {
+    try {
+      const img = await loadImage(f);
+      out.push({ full: resize(img, 1280, 0.82), thumb: resize(img, 420, 0.72) });
+    } catch (e) { toast(e.message); }
+  }
+  return out;
+}
+
+async function handleFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) return;
+  if (!draft && needKey()) return;
+  const room = MAX_PHOTOS - (draft ? draft.photos.length : 0);
+  if (files.length > room) toast(`Puoi usare al massimo ${MAX_PHOTOS} foto per auto`);
+  const photos = await filesToPhotos(files.slice(0, Math.max(0, room)));
+  if (!photos.length) return;
+  if (!draft) draft = { photos: [] };
+  draft.photos.push(...photos);
+  renderComposer();
+}
+
+function startMultiScan() {
+  if (needKey()) return;
+  draft = { photos: [] };
+  renderComposer();
+}
+
+function closeComposer() { draft = null; $('#overlay').innerHTML = ''; }
+
+function renderComposer() {
+  const ov = $('#overlay');
+  const n = draft.photos.length;
+  const slots = draft.photos.map((p, i) => `
+    <div class="slot ${i === 0 ? 'main-slot' : ''}">
+      <img src="${p.thumb}" alt="Foto ${i + 1}">
+      <button class="rm" data-rm="${i}" aria-label="Rimuovi foto">${IC.x}</button>
+      <span class="tag">${i === 0 ? 'Principale' : 'Foto ' + (i + 1)}</span>
+    </div>`).join('');
+  const add = n < MAX_PHOTOS ? `
+    <div class="slot add">
+      <div class="add-btns">
+        <button data-add="camera" aria-label="Scatta una foto">${IC.camera}</button>
+        <button data-add="gallery" aria-label="Scegli dalla galleria">${IC.gallery}</button>
+      </div>
+      <small>${n ? 'Aggiungi un\'altra angolazione' : 'Scatta o scegli le foto'}</small>
+    </div>` : '';
+  const title = n === 0 ? 'Più foto, più precisione' : n === 1 ? 'Pronta da analizzare' : `Analisi con ${n} foto`;
+  const text = n === 0
+    ? `Se l'auto è lontana, coperta o poco riconoscibile, aggiungi fino a ${MAX_PHOTOS} foto della stessa auto: l'AI le combina per un risultato più preciso.`
+    : n === 1
+      ? 'Auto poco riconoscibile? Aggiungi altre foto della stessa auto da angolazioni diverse: l\'AI le userà tutte insieme.'
+      : 'L\'AI combinerà tutte le foto per identificare l\'auto. La prima è quella che vedrai sulla carta.';
+  ov.innerHTML = `
+    <div class="composer">
+      <div class="eyebrow">${draft.replaceId ? 'Rianalizza auto' : 'Nuova scansione'} · ${n}/${MAX_PHOTOS} foto</div>
+      <h2 style="margin-top:6px">${title}</h2>
+      <p>${text}</p>
+      <div class="slots">${slots}${add}</div>
+      ${n < MAX_PHOTOS ? '<div class="angle-hints"><span>Frontale</span><span>Posteriore</span><span>Fiancata</span><span>Logo e scritte</span><span>Cerchi</span></div>' : ''}
+      <button class="btn primary block" id="cmpGo" ${n ? '' : 'disabled'}>${IC.scan} ${n > 1 ? `Analizza ${n} foto` : 'Analizza'}</button>
+      <button class="btn ghost block" id="cmpCancel" style="margin-top:8px">Annulla</button>
+    </div>`;
+  ov.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => {
+    draft.photos.splice(+b.dataset.rm, 1);
+    if (!draft.photos.length && !draft.replaceId) renderComposer(); else if (!draft.photos.length) closeComposer(); else renderComposer();
+  });
+  ov.querySelectorAll('[data-add]').forEach(b => b.onclick = () => $(b.dataset.add === 'camera' ? '#cameraInput' : '#galleryInput').click());
+  $('#cmpCancel').onclick = closeComposer;
+  $('#cmpGo').onclick = () => { const d = draft; draft = null; if (d.photos.length) runScan(d); };
+}
+
+function messageCard({ icon, title, text, primary, onPrimary, secondary, onSecondary }) {
   const ov = $('#overlay');
   ov.innerHTML = `
-    <div class="scanning"><img src="${full}" alt=""><div class="laser"></div></div>
+    <div class="msg-card">
+      <div class="empty" style="padding-bottom:20px"><div class="ico">${icon}</div><h3>${title}</h3><p>${esc(text)}</p></div>
+      <button class="btn primary block" id="msgA">${primary}</button>
+      ${secondary ? `<button class="btn ghost block" id="msgB" style="margin-top:8px">${secondary}</button>` : ''}
+    </div>`;
+  $('#msgA').onclick = onPrimary;
+  if (secondary) $('#msgB').onclick = onSecondary;
+}
+
+async function runScan({ photos, hint, replaceId }) {
+  const ov = $('#overlay');
+  const fulls = photos.map(p => p.full);
+  const st = Settings.get();
+  ov.innerHTML = `
+    <div class="scanning">
+      <div class="main"><img id="scanImg" src="${fulls[0]}" alt=""><div class="grid-ov"></div><div class="laser"></div>
+        <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i></div>
+      ${photos.length > 1 ? `<div class="scan-thumbs">${photos.map((p, i) => `<img src="${p.thumb}" class="${i === 0 ? 'on' : ''}" alt="">`).join('')}</div>` : ''}
+    </div>
     <div class="scan-msg" id="scanMsg">${SCAN_MSGS[0]}</div>
-    <div class="scan-sub">${Settings.get().demo ? 'Modalità demo: risultato di esempio' : 'Analisi con ' + providerName(Settings.get())}</div>`;
+    <div class="scan-sub">${st.demo ? 'Modalità demo: risultato di esempio' : 'Analisi con ' + providerName(st)}${photos.length > 1 ? ` · ${photos.length} foto` : ''}</div>
+    <div class="dots-loader"><i></i><i></i><i></i></div>`;
   let i = 0;
-  const timer = setInterval(() => { const m = $('#scanMsg'); if (m) m.textContent = SCAN_MSGS[++i % SCAN_MSGS.length]; }, 1700);
+  const timer = setInterval(() => {
+    i++;
+    const m = $('#scanMsg'); if (m) m.textContent = SCAN_MSGS[i % SCAN_MSGS.length];
+    if (photos.length > 1) {
+      const k = i % photos.length, img = $('#scanImg');
+      if (img) img.src = fulls[k];
+      ov.querySelectorAll('.scan-thumbs img').forEach((t, j) => t.classList.toggle('on', j === k));
+    }
+  }, 1700);
   const locP = getLocation();
+  const retryWithMore = () => { draft = { photos, replaceId, hint }; renderComposer(); };
   try {
-    const raw = await analyze(full, hint);
+    const raw = await analyze(fulls, hint);
     const data = normalizeResult(raw);
     if (raw.is_vehicle === false) {
       clearInterval(timer);
-      ov.innerHTML = `
-        <div class="reveal">
-          <div class="empty"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9l6 6M15 9l-6 6"/></svg>
-          <h3>Nessuna auto trovata</h3><p>${esc(raw.not_vehicle_reason || 'Inquadra meglio il veicolo e riprova.')}</p></div>
-          <button class="btn primary block" id="ovClose">Riprova</button>
-        </div>`;
-      $('#ovClose').onclick = () => { ov.innerHTML = ''; };
+      messageCard({ icon: IC.nocar, title: 'Nessuna auto trovata', text: raw.not_vehicle_reason || 'Inquadra meglio il veicolo e riprova.',
+        primary: `${IC.layers} Aggiungi altre foto`, onPrimary: retryWithMore, secondary: 'Chiudi', onSecondary: () => { ov.innerHTML = ''; } });
       return;
     }
     const location = await locP;
@@ -419,48 +552,47 @@ async function runScan({ full, thumb, hint, replaceId }) {
     const isNew = !spots.some(s => s.id !== replaceId && modelKey(s.data) === modelKey(data));
     const xp = RARITIES[data.rarity].xp * (isNew ? 2 : 1);
     const id = replaceId || uid();
-    const spot = { id, createdAt: old?.createdAt || Date.now(), thumb, data, location: location || old?.location || null, xp, isNew };
+    const spot = { id, createdAt: old?.createdAt || Date.now(), thumb: photos[0].thumb, photoCount: fulls.length, data, location: location || old?.location || null, xp, isNew };
     const before = computeStats();
-    await DB.put('images', { id, full });
+    await DB.put('images', { id, full: fulls[0], extras: fulls.slice(1) });
     await DB.put('spots', spot);
     await loadSpots();
     const after = computeStats();
     clearInterval(timer);
-    showReveal(spot, full, before, after);
+    showReveal(spot, before, after);
   } catch (e) {
     clearInterval(timer);
-    ov.innerHTML = `
-      <div class="reveal">
-        <div class="empty"><svg viewBox="0 0 24 24"><path d="M12 3l10 18H2z"/><path d="M12 10v4M12 17.5v.5"/></svg>
-        <h3>Analisi non riuscita</h3><p>${esc(e.message)}</p></div>
-        <button class="btn primary block" id="ovClose">Chiudi</button>
-      </div>`;
-    $('#ovClose').onclick = () => { ov.innerHTML = ''; };
+    messageCard({ icon: IC.warn, title: 'Analisi non riuscita', text: e.message,
+      primary: 'Riprova', onPrimary: () => runScan({ photos, hint, replaceId }), secondary: 'Chiudi', onSecondary: () => { ov.innerHTML = ''; } });
   }
 }
 
-function showReveal(spot, full, before, after) {
+function showReveal(spot, before, after) {
   const d = spot.data, r = RARITIES[d.rarity];
   const newAch = after.unlocked.filter(a => !before.unlocked.includes(a)).map(a => ACHIEVEMENTS.find(x => x.id === a).name);
   const ov = $('#overlay');
   ov.innerHTML = `
     <div class="reveal" style="--rc:${r.color}">
+      <div class="rays"></div>
       <div class="tier">${r.label}</div>
-      <div class="carcard flip">
-        <div class="photo"><img src="${full}" alt=""><span class="badge">${r.label}</span>${spot.isNew ? '<span class="badge new">NUOVA NEL DEX</span>' : ''}</div>
-        <div class="head" style="padding-bottom:16px">
-          <div class="make">${esc(d.origin_flag || '')} ${esc(d.make)}</div>
-          <h2>${esc(d.model)}</h2>
-          <div class="gen">${esc(d.year_estimate || d.generation || '')}</div>
-        </div>
+      ${gemsHTML(r.rank)}
+      <div class="flip" style="position:relative">
+        ${tileHTML(spot, { noLink: true })}
+        ${spot.isNew ? '<span class="badge new">Nuova nel Dex</span>' : ''}
       </div>
-      <div class="xp">+${spot.xp} XP${spot.isNew ? ' · bonus prima scoperta ×2' : ''}</div>
-      ${after.level > before.level ? `<div class="xp">Livello ${after.level} raggiunto!</div>` : ''}
-      ${newAch.length ? `<div class="xp">Traguardo sbloccato: ${esc(newAch.join(', '))}</div>` : ''}
+      <div class="pills">
+        <span class="pill xp">${IC.bolt} +${spot.xp} XP${spot.isNew ? ' · ×2' : ''}</span>
+        ${after.level > before.level ? `<span class="pill">${IC.star} Livello ${after.level}!</span>` : ''}
+        ${newAch.map(a => `<span class="pill">${IC.trophy} ${esc(a)}</span>`).join('')}
+      </div>
       <button class="btn primary block" id="ovOpen">Vedi scheda completa</button>
     </div>`;
   if (navigator.vibrate) navigator.vibrate(r.rank >= 4 ? [60, 40, 120] : 40);
-  $('#ovOpen').onclick = () => { ov.innerHTML = ''; location.hash = '#/spot/' + spot.id; };
+  $('#ovOpen').onclick = () => {
+    ov.innerHTML = '';
+    const target = '#/spot/' + spot.id;
+    if (location.hash === target) route(); else location.hash = target; // stessa pagina (rianalisi): ridisegna
+  };
 }
 
 /* ---------- Demo ---------- */
@@ -481,79 +613,108 @@ function demoResult(hint) {
 }
 
 /* ---------- Componenti ---------- */
-function tileHTML(s) {
-  const d = s.data, r = RARITIES[d.rarity];
-  return `<a class="tile" href="#/spot/${s.id}" style="--rc:${r.color}">
-    <img src="${s.thumb}" alt="" loading="lazy">
-    <span class="badge">${r.label}</span>
-    <div class="meta"><div class="name">${esc(d.make)} ${esc(d.model)}</div>
-    <div class="sub">${eurCompact(d.value_eur_estimate)} · ${num(d.horsepower, ' CV')}</div></div>
-  </a>`;
+function gemsHTML(rank) {
+  return `<span class="gems">${[1, 2, 3, 4, 5].map(i => `<i class="gem ${i <= rank ? '' : 'off'}"></i>`).join('')}</span>`;
 }
 
-function setChrome({ title, back = false, tab, right = '' }) {
-  $('#title').textContent = title;
+function tileHTML(s, { count = 0, noLink = false } = {}) {
+  const d = s.data, r = RARITIES[d.rarity];
+  const tag = noLink ? 'div' : 'a';
+  return `<${tag} class="tile ${r.rank >= 4 ? 'foil' : ''}" ${noLink ? '' : `href="#/spot/${s.id}"`} style="--rc:${r.color}">
+    <img src="${s.thumb}" alt="" loading="lazy">
+    <span class="badge">${r.label}</span>
+    ${count > 1 ? `<span class="badge dark count">×${count}</span>` : ''}
+    <div class="meta">
+      <div class="mk">${esc(d.origin_flag || '')} ${esc(d.make)}</div>
+      <div class="name">${esc(d.model)}</div>
+      <div class="sub"><span>${eurCompact(d.value_eur_estimate)}</span><span>${num(d.horsepower, ' CV')}</span></div>
+    </div>
+  </${tag}>`;
+}
+
+function ringStyle(frac, color = 'var(--accent)') {
+  return `background:conic-gradient(${color} ${Math.max(0, Math.min(1, frac)) * 360}deg, var(--surface-3) 0)`;
+}
+
+function setChrome({ title = '', back = false, tab, right = '', brand = false }) {
+  $('#title').innerHTML = brand ? '<span class="wordmark">Spot<i>to</i></span>' : esc(title);
   $('#backBtn').hidden = !back;
   $('#topbarRight').innerHTML = right;
   document.querySelectorAll('.tabbar a').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
+  view.style.animation = 'none'; void view.offsetWidth; view.style.animation = '';
   window.scrollTo(0, 0);
 }
 
 /* ---------- Schermate ---------- */
 function renderScan() {
   const st = computeStats();
-  setChrome({ title: 'Spotto', tab: 'scan', right: `<span class="badge" style="--rc:var(--accent);margin-top:8px">LV ${st.level}</span>` });
+  setChrome({ brand: true, tab: 'scan', right: `<a class="lv-pill" href="#/profile"><b>${st.level}</b>${num(st.xp)} XP</a>` });
   view.innerHTML = `
-    <section class="hero-scan">
-      <div class="viewfinder"><i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
-        <svg viewBox="0 0 24 24"><path d="M3 15l2-5c.4-1 1.2-2 2.6-2h8.8c1.4 0 2.2 1 2.6 2l2 5v3h-2.5M5.5 18H3v-3"/><circle cx="7.5" cy="17.5" r="1.8"/><circle cx="16.5" cy="17.5" r="1.8"/><path d="M9.3 17.5h5.4M5 12h14"/></svg>
+    <section class="hero">
+      <div class="viewfinder">
+        <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+        ${CAR_OUTLINE}
+        <div class="sweep"></div>
+        <div class="hud">AI · PRONTA</div>
       </div>
-      <h2>Hai visto un'auto?</h2>
-      <p class="muted">Scatta una foto: scopri marca, modello, valore e rarità e aggiungila al tuo garage.</p>
+      <h2>Hai visto<br>un'<em>auto</em>?</h2>
+      <p class="muted">Scatta una foto: scopri modello, valore e rarità e aggiungila al tuo garage.</p>
       <div class="actions">
-        <button class="btn primary" id="shootBtn"><svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>Scatta foto</button>
-        <button class="btn" id="galleryBtn" aria-label="Scegli dalla galleria"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg></button>
+        <button class="btn primary" id="shootBtn">${IC.camera} Scatta foto</button>
+        <button class="btn" id="galleryBtn" aria-label="Scegli dalla galleria">${IC.gallery}</button>
+        <button class="btn" id="multiBtn" aria-label="Scansione con più foto">${IC.layers}</button>
       </div>
-      ${Settings.get().demo ? '<p class="small muted" style="margin-top:10px">Modalità demo attiva: i risultati sono di esempio. Inserisci la chiave gratuita nel <a class="link" href="#/profile">Profilo</a>.</p>' : ''}
+      ${Settings.get().demo ? '<div class="demo-note">Modalità demo attiva: i risultati sono di esempio. Inserisci la chiave gratuita nel <a class="link" href="#/profile">Profilo</a>.</div>' : ''}
     </section>
+    <a class="card level-strip" href="#/profile">
+      <div class="ring" style="width:46px;height:46px;${ringStyle(st.levelProgress)}"><b style="font-size:19px">${st.level}</b></div>
+      <div class="track">
+        <div class="row" style="justify-content:space-between"><span class="eyebrow">Livello ${st.level}</span><span class="small muted">${num(st.xp)} / ${num(st.nextLvlXp)} XP</span></div>
+        <div class="xpbar" style="margin-top:8px"><i style="width:${st.levelProgress * 100}%"></i></div>
+      </div>
+    </a>
     <div class="quick-stats">
       <div class="stat"><b>${st.count}</b><span>Auto</span></div>
-      <div class="stat"><b>${eurCompact(st.value)}</b><span>Valore garage</span></div>
+      <div class="stat"><b>${eurCompact(st.value)}</b><span>Valore</span></div>
       <div class="stat"><b>${st.brands}</b><span>Marchi</span></div>
     </div>
     ${spots.length ? `
     <section class="section">
       <div class="section-head"><h2>Ultimi avvistamenti</h2><a href="#/garage">Tutti</a></div>
-      <div class="hscroll">${spots.slice(0, 10).map(tileHTML).join('')}</div>
+      <div class="hscroll">${spots.slice(0, 10).map(s => tileHTML(s)).join('')}</div>
     </section>` : ''}
     <section class="section">
-      <div class="section-head"><h2>Consigli per foto migliori</h2></div>
-      <div class="card small muted" style="line-height:1.55">
-        Inquadra l'auto intera di tre quarti, con frontale o posteriore visibili. Evita controluce forti e riflessi.
-        Dettagli come fari, calandra e scritte sul portellone aiutano a riconoscere la versione esatta.
+      <div class="section-head"><h2>Foto perfette</h2></div>
+      <div class="tips">
+        <div class="tip">${IC.camera}<span>Inquadra l'auto intera di tre quarti, con frontale o posteriore ben visibili.</span></div>
+        <div class="tip">${IC.layers}<span>Auto lontana o coperta? Usa il tasto con i due riquadri per analizzare fino a ${MAX_PHOTOS} foto insieme.</span></div>
+        <div class="tip">${IC.light}<span>Evita controluce e riflessi forti: fari, calandra e scritte aiutano a riconoscere la versione.</span></div>
       </div>
     </section>`;
-  $('#shootBtn').onclick = () => $('#cameraInput').click();
-  $('#galleryBtn').onclick = () => $('#galleryInput').click();
+  $('#shootBtn').onclick = () => { if (!needKey()) $('#cameraInput').click(); };
+  $('#galleryBtn').onclick = () => { if (!needKey()) $('#galleryInput').click(); };
+  $('#multiBtn').onclick = startMultiScan;
 }
 
 const garageState = { rarity: 'all', sort: 'recent', q: '', mode: 'grid' };
 function renderGarage() {
-  setChrome({ title: 'Il mio garage', tab: 'garage' });
+  setChrome({ title: 'Garage', tab: 'garage' });
   const st = computeStats();
   if (!spots.length) {
-    view.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M3 10l9-6 9 6v10H3z"/><path d="M7 20v-6h10v6"/></svg>
-      <h3>Il garage è vuoto</h3><p>Le auto che scansioni finiranno qui.</p>
-      <a class="btn primary" style="margin-top:16px" href="#/scan">Scansiona la prima auto</a></div>`;
+    view.innerHTML = `<div class="empty"><div class="ico">${IC.garage}</div>
+      <h3>Il garage è vuoto</h3><p>Le auto che scansioni finiranno qui, pronte da collezionare.</p>
+      <a class="btn primary" style="margin-top:18px" href="#/scan">${IC.camera} Scansiona la prima auto</a></div>`;
     return;
   }
-  const bar = RARITY_KEYS.map(k => st.byRarity[k] ? `<i style="width:${st.byRarity[k] / st.count * 100}%;background:${RARITIES[k].color}"></i>` : '').join('');
+  const bar = RARITY_KEYS.filter(k => st.byRarity[k]).map(k => `<i style="flex:${st.byRarity[k]};background:${RARITIES[k].color}"></i>`).join('');
+  const legend = RARITY_KEYS.filter(k => st.byRarity[k]).map(k => `<span><i class="gem" style="--rc:${RARITIES[k].color}"></i>${RARITIES[k].label} ${st.byRarity[k]}</span>`).join('');
   view.innerHTML = `
-    <div class="summary">
-      <div class="big"><span class="muted small">Valore stimato del garage</span><b>${eur.format(st.value)}</b>
-        <div class="rarity-bar">${bar}</div></div>
-      <div class="stat"><b>${st.count}</b><span>Auto avvistate</span></div>
-      <div class="stat"><b>${st.models}</b><span>Modelli unici</span></div>
+    <div class="value-hero">
+      <div class="eyebrow">Valore stimato del garage</div>
+      <b>${eur.format(st.value)}</b>
+      <div class="sub"><span>${st.count} auto</span><span>${st.models} modelli unici</span><span>${st.brands} marchi</span></div>
+      <div class="rarity-bar">${bar}</div>
+      <div class="legend">${legend}</div>
     </div>
     <div class="seg"><button data-mode="grid">Collezione</button><button data-mode="map">Mappa</button></div>
     <div id="garageBody"></div>`;
@@ -566,12 +727,12 @@ function renderGarage() {
   const body = $('#garageBody');
   body.innerHTML = `
     <div class="chips">
-      <button class="chip" data-r="all">Tutte</button>
-      ${RARITY_KEYS.map(k => `<button class="chip" data-r="${k}" style="--rc:${RARITIES[k].color}"><span class="dot"></span>${RARITIES[k].label} ${st.byRarity[k] || 0}</button>`).join('')}
+      <button class="chip" data-r="all">Tutte ${st.count}</button>
+      ${RARITY_KEYS.map(k => `<button class="chip" data-r="${k}"><i class="gem" style="--rc:${RARITIES[k].color}"></i>${RARITIES[k].label} ${st.byRarity[k] || 0}</button>`).join('')}
     </div>
     <div class="toolbar">
-      <input class="input" type="search" placeholder="Cerca marca o modello" id="gSearch" value="${esc(garageState.q)}">
-      <select class="input" id="gSort">
+      <label class="search">${IC.search}<input class="input" type="search" placeholder="Cerca marca o modello" id="gSearch" value="${esc(garageState.q)}"></label>
+      <select class="input" id="gSort" aria-label="Ordina">
         <option value="recent">Recenti</option><option value="value">Valore</option>
         <option value="rarity">Rarità</option><option value="hp">Potenza</option><option value="name">Nome</option>
       </select>
@@ -580,7 +741,7 @@ function renderGarage() {
   const draw = () => {
     body.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c.dataset.r === garageState.rarity));
     const q = norm(garageState.q);
-    let list = spots.filter(s => (garageState.rarity === 'all' || s.data.rarity === garageState.rarity)
+    const list = spots.filter(s => (garageState.rarity === 'all' || s.data.rarity === garageState.rarity)
       && (!q || norm(s.data.make + s.data.model).includes(q)));
     const sorters = {
       recent: (a, b) => b.createdAt - a.createdAt,
@@ -590,7 +751,7 @@ function renderGarage() {
       name: (a, b) => (a.data.make + a.data.model).localeCompare(b.data.make + b.data.model),
     };
     list.sort(sorters[garageState.sort]);
-    $('#gGrid').innerHTML = list.length ? list.map(tileHTML).join('') : '<p class="muted small">Nessuna auto con questi filtri.</p>';
+    $('#gGrid').innerHTML = list.length ? list.map(s => tileHTML(s)).join('') : '<p class="muted small">Nessuna auto con questi filtri.</p>';
   };
   body.querySelectorAll('.chip').forEach(c => c.onclick = () => { garageState.rarity = c.dataset.r; draw(); });
   $('#gSearch').oninput = e => { garageState.q = e.target.value; draw(); };
@@ -614,8 +775,8 @@ function loadLeaflet() {
 async function renderMap(el) {
   const withLoc = spots.filter(s => s.location);
   if (!withLoc.length) {
-    el.innerHTML = `<div class="empty"><svg viewBox="0 0 24 24"><path d="M12 21s-7-6.5-7-12a7 7 0 0114 0c0 5.5-7 12-7 12z"/><circle cx="12" cy="9" r="2.5"/></svg>
-      <h3>Nessuna posizione salvata</h3><p>Attiva "Salva posizione degli avvistamenti" nel <a class="link" href="#/profile">Profilo</a> per vedere dove hai trovato ogni auto.</p></div>`;
+    el.innerHTML = `<div class="empty"><div class="ico">${IC.pin}</div>
+      <h3>Nessuna posizione</h3><p>Attiva "Salva posizione degli avvistamenti" nel <a class="link" href="#/profile">Profilo</a> per vedere dove hai trovato ogni auto.</p></div>`;
     return;
   }
   el.innerHTML = '<div id="map"></div>';
@@ -625,21 +786,26 @@ async function renderMap(el) {
   const bounds = [];
   for (const s of withLoc) {
     const r = RARITIES[s.data.rarity];
-    L.circleMarker([s.location.lat, s.location.lon], { radius: 9, color: '#0e0f12', weight: 2, fillColor: r.hex, fillOpacity: 1 })
+    L.circleMarker([s.location.lat, s.location.lon], { radius: 9, color: '#0a0b0e', weight: 2, fillColor: r.hex, fillOpacity: 1 })
       .addTo(map).bindPopup(`<b>${esc(s.data.make)} ${esc(s.data.model)}</b><br>${r.label} · ${eurCompact(s.data.value_eur_estimate)}<br><a href="#/spot/${s.id}">Apri scheda</a>`);
     bounds.push([s.location.lat, s.location.lon]);
   }
   map.fitBounds(bounds, { padding: [30, 30], maxZoom: 15 });
 }
 
+function meterHTML(label, value, frac) {
+  return `<div class="meter"><div class="lbl"><span>${label}</span><b>${value}</b></div>
+    <div class="bar"><i style="width:${Math.max(3, Math.min(100, frac * 100))}%"></i></div></div>`;
+}
+
 async function renderSpot(id) {
   const s = spots.find(x => x.id === id);
   if (!s) { location.hash = '#/garage'; return; }
   const d = s.data, r = RARITIES[d.rarity];
-  setChrome({ title: `${d.make} ${d.model}`, back: true, tab: 'garage',
-    right: `<button class="icon-btn" id="shareBtn" aria-label="Condividi"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5"/><path d="M5 13v7h14v-7"/></svg></button>` });
+  setChrome({ title: d.make, back: true, tab: 'garage',
+    right: `<button class="icon-btn" id="shareBtn" aria-label="Condividi">${IC.share}</button>` });
   const img = await DB.get('images', id);
-  const photo = img?.full || s.thumb;
+  const photos = img ? [img.full, ...(img.extras || [])] : [s.thumb];
   const info = [
     ['Generazione', d.generation], ['Anno stimato', d.year_estimate], ['Carrozzeria', d.body_style], ['Categoria', d.category],
     ['Origine', [d.origin_flag, d.origin_country].filter(Boolean).join(' ')], ['Motore', d.engine], ['Alimentazione', d.fuel],
@@ -648,43 +814,78 @@ async function renderSpot(id) {
     ['Prezzo da nuova', d.new_price_eur ? eur.format(d.new_price_eur) : null], ['Colore', d.color],
     ['Avvistata il', fmtDate(s.createdAt)],
   ].filter(([, v]) => v);
+  const conf = d.confidence ?? null;
   view.innerHTML = `
-    <article class="carcard" style="--rc:${r.color}">
-      <div class="photo"><img src="${photo}" alt="${esc(d.make + ' ' + d.model)}"><span class="badge">${r.label}</span></div>
-      <div class="head">
-        <div class="make">${esc(d.origin_flag || '')} ${esc(d.make)}</div>
-        <h2>${esc(d.model)}</h2>
-        <div class="gen">${esc([d.trim, d.year_from ? `${d.year_from}–${d.year_to || 'oggi'}` : ''].filter(Boolean).join(' · '))}</div>
+    <div style="--rc:${r.color}">
+      <div class="detail-hero">
+        <div class="gallery" id="gal">${photos.map((p, i) => `<img src="${p}" alt="${esc(d.make + ' ' + d.model)} foto ${i + 1}">`).join('')}</div>
+        <span class="badge">${r.label}</span>
+        ${photos.length > 1 ? `<div class="dots">${photos.map((_, i) => `<i class="${i === 0 ? 'on' : ''}"></i>`).join('')}</div>` : ''}
+        <div class="detail-title">
+          <div class="mk">${esc(d.origin_flag || '')} ${esc(d.make)}</div>
+          <h2>${esc(d.model)}</h2>
+          <div class="gen">${esc([d.trim, d.year_from ? `${d.year_from}–${d.year_to || 'oggi'}` : '', d.category].filter(Boolean).join(' · '))}</div>
+        </div>
       </div>
-      <div class="value-box">
-        <div><span class="muted small">Valore stimato</span><br><b>${d.value_eur_estimate ? eur.format(d.value_eur_estimate) : '—'}</b></div>
+
+      <div class="panel value-panel">
+        <div><div class="eyebrow">Valore stimato</div><b>${d.value_eur_estimate ? eur.format(d.value_eur_estimate) : '—'}</b></div>
         <div class="range">${d.value_eur_min && d.value_eur_max ? `da ${eurCompact(d.value_eur_min)}<br>a ${eurCompact(d.value_eur_max)}` : ''}</div>
       </div>
-      <div class="score"><span class="small muted">Rarità</span><div class="track"><div class="fill" style="width:${d.rarity_score}%"></div></div><b>${d.rarity_score}/100</b></div>
-      <div class="specs">
-        <div class="spec"><span>Potenza</span><b>${num(d.horsepower, ' CV')}</b></div>
-        <div class="spec"><span>0–100 km/h</span><b>${d.acceleration_0_100 ? num(d.acceleration_0_100, ' s') : '—'}</b></div>
-        <div class="spec"><span>Velocità max</span><b>${num(d.top_speed_kmh, ' km/h')}</b></div>
-        <div class="spec"><span>XP guadagnati</span><b>+${s.xp}</b></div>
+
+      <div class="panel">
+        <h3>Rarità</h3>
+        <div class="rarity-panel">
+          <div class="big">${d.rarity_score}<span class="muted" style="font-size:18px">/100</span></div>
+          <div class="grow"><div style="font-family:var(--display);font-size:20px;font-weight:800;text-transform:uppercase;color:var(--rc)">${r.label}</div>${gemsHTML(r.rank)}</div>
+          <span class="badge dark">+${s.xp} XP</span>
+        </div>
+        ${d.rarity_reason ? `<p class="prose" style="margin-top:10px;font-size:14px">${esc(d.rarity_reason)}</p>` : ''}
       </div>
-      ${d.rarity_reason ? `<div class="prose"><h3>Perché è ${r.label.toLowerCase()}</h3>${esc(d.rarity_reason)}</div>` : ''}
-      ${d.description ? `<div class="prose"><h3>L'auto</h3>${esc(d.description)}</div>` : ''}
-      <div class="infolist">${info.map(([k, v]) => `<div><span>${k}</span><span>${esc(v)}</span></div>`).join('')}</div>
-      ${d.fun_facts.length ? `<div class="prose"><h3>Curiosità</h3><ul class="facts">${d.fun_facts.map(f => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
-      ${d.collector_notes ? `<div class="prose"><h3>Note da collezionista</h3>${esc(d.collector_notes)}</div>` : ''}
-      <div class="prose">
-        <div class="conf">Affidabilità del riconoscimento: ${d.confidence ?? '—'}%. Valori e dati sono stime dell'intelligenza artificiale, non perizie.</div>
-        ${d.alternatives.length ? `<div class="small muted" style="margin-top:10px">Non è lei? Potrebbe essere:</div>
+
+      <div class="panel">
+        <h3>Prestazioni</h3>
+        ${meterHTML('Potenza', num(d.horsepower, ' CV'), (d.horsepower || 0) / 1000)}
+        ${meterHTML('0–100 km/h', d.acceleration_0_100 ? num(d.acceleration_0_100, ' s') : '—', d.acceleration_0_100 ? (16 - d.acceleration_0_100) / 14 : 0)}
+        ${meterHTML('Velocità massima', num(d.top_speed_kmh, ' km/h'), (d.top_speed_kmh || 0) / 420)}
+      </div>
+
+      ${d.description ? `<div class="panel"><h3>L'auto</h3><p class="prose">${esc(d.description)}</p></div>` : ''}
+      <div class="panel"><h3>Scheda tecnica</h3><div class="infolist">${info.map(([k, v]) => `<div><span>${k}</span><span>${esc(v)}</span></div>`).join('')}</div></div>
+      ${d.fun_facts.length ? `<div class="panel"><h3>Curiosità</h3><ol class="facts">${d.fun_facts.map(f => `<li>${esc(f)}</li>`).join('')}</ol></div>` : ''}
+      ${d.collector_notes ? `<div class="panel"><h3>Note da collezionista</h3><p class="prose">${esc(d.collector_notes)}</p></div>` : ''}
+
+      <div class="panel">
+        <h3>Riconoscimento</h3>
+        <div class="conf">
+          <div class="ring" style="width:46px;height:46px;${ringStyle((conf || 0) / 100, conf >= 70 ? 'var(--ok)' : conf >= 40 ? 'var(--r-legend)' : 'var(--danger)')}"><span>${conf ?? '—'}%</span></div>
+          <span>Affidabilità dell'identificazione, basata su ${photos.length} ${photos.length === 1 ? 'foto' : 'foto'}. Valori e dati sono stime dell'AI, non perizie.</span>
+        </div>
+        ${d.alternatives.length ? `<div class="small muted" style="margin-top:14px">Non è lei? Potrebbe essere:</div>
           <div class="alts">${d.alternatives.map((a, i) => `<button class="btn sm" data-alt="${i}">${esc(a.make)} ${esc(a.model)}</button>`).join('')}</div>` : ''}
-        <div class="alts"><button class="btn sm" id="fixBtn">Correggi a mano…</button></div>
+        <div class="actions-col">
+          ${photos.length < MAX_PHOTOS ? `<button class="btn block" id="addPhotosBtn">${IC.layers} Aggiungi foto e rianalizza</button>` : ''}
+          <button class="btn block" id="fixBtn">${IC.edit} Correggi a mano</button>
+        </div>
       </div>
-      <div class="foot">
-        ${s.location ? `<a class="btn block" target="_blank" rel="noopener" href="https://maps.apple.com/?ll=${s.location.lat},${s.location.lon}&q=${encodeURIComponent(d.make + ' ' + d.model)}">Vedi dove l'hai trovata</a>` : ''}
-        <button class="btn danger block" id="delBtn">Elimina dal garage</button>
+
+      <div class="actions-col">
+        ${s.location ? `<a class="btn block" target="_blank" rel="noopener" href="https://maps.apple.com/?ll=${s.location.lat},${s.location.lon}&q=${encodeURIComponent(d.make + ' ' + d.model)}">${IC.pin} Vedi dove l'hai trovata</a>` : ''}
+        <button class="btn block" id="shareBtn2">${IC.share} Condividi la carta</button>
+        <button class="btn ghost danger block" id="delBtn">${IC.trash} Elimina dal garage</button>
       </div>
-    </article>`;
-  const reanalyze = hint => runScan({ full: photo, thumb: s.thumb, hint, replaceId: s.id });
+    </div>`;
+
+  const gal = $('#gal');
+  if (photos.length > 1) gal.onscroll = () => {
+    const k = Math.round(gal.scrollLeft / gal.clientWidth);
+    view.querySelectorAll('.dots i').forEach((dot, j) => dot.classList.toggle('on', j === k));
+  };
+  const photoObjs = () => photos.map((p, i) => ({ full: p, thumb: i === 0 ? s.thumb : p }));
+  const reanalyze = hint => { if (!needKey()) runScan({ photos: photoObjs(), hint, replaceId: s.id }); };
   view.querySelectorAll('[data-alt]').forEach(b => b.onclick = () => { const a = d.alternatives[+b.dataset.alt]; reanalyze(`${a.make} ${a.model}`); });
+  const addBtn = $('#addPhotosBtn');
+  if (addBtn) addBtn.onclick = () => { if (needKey()) return; draft = { photos: photoObjs(), replaceId: s.id }; renderComposer(); };
   $('#fixBtn').onclick = () => {
     const v = prompt('Scrivi marca e modello corretti (es. "BMW M3 E46")');
     if (v && v.trim()) reanalyze(v.trim());
@@ -694,7 +895,7 @@ async function renderSpot(id) {
     await DB.del('spots', id); await DB.del('images', id); await loadSpots();
     toast('Auto eliminata'); location.hash = '#/garage';
   };
-  $('#shareBtn').onclick = () => shareCard(s, photo);
+  $('#shareBtn').onclick = $('#shareBtn2').onclick = () => shareCard(s, photos[0]);
 }
 
 function renderDex() {
@@ -710,17 +911,22 @@ function renderDex() {
   const all = [...DEX_BRANDS, ...extra];
   const foundCount = all.filter(([b]) => found.has(norm(b))).length;
   const models = new Set(spots.map(s => modelKey(s.data))).size;
+  // marchi trovati in cima, poi quelli da scoprire
+  const sorted = [...all].sort((a, b) => (found.has(norm(b[0])) - found.has(norm(a[0]))) || a[0].localeCompare(b[0]));
   view.innerHTML = `
-    <div class="card dex-progress">
-      <div class="row"><div class="grow"><b style="font-size:20px">${foundCount} / ${all.length}</b> <span class="muted">marchi scoperti</span></div>
-      <span class="muted small">${models} modelli unici</span></div>
-      <div class="progress"><i style="width:${foundCount / all.length * 100}%"></i></div>
+    <div class="card dex-hero">
+      <div class="ring" style="${ringStyle(foundCount / all.length)}"><div style="text-align:center"><b>${Math.round(foundCount / all.length * 100)}%</b></div></div>
+      <div class="grow">
+        <div class="eyebrow">Collezione marchi</div>
+        <div style="font-family:var(--display);font-size:30px;font-weight:800;line-height:1.05;margin-top:2px">${foundCount} <span class="muted">/ ${all.length}</span></div>
+        <div class="small muted" style="margin-top:2px">${models} modelli unici scoperti</div>
+      </div>
     </div>
     <div class="brand-grid">
-      ${all.map(([b, flag]) => {
+      ${sorted.map(([b, flag]) => {
         const f = found.get(norm(b));
         return f ? `<a class="brand found" href="#/brand/${encodeURIComponent(b)}"><span class="flag">${esc(flag)}</span><span class="bn">${esc(b)}</span><span class="bc">${f.models.size} ${f.models.size === 1 ? 'modello' : 'modelli'}</span></a>`
-                 : `<div class="brand locked"><span class="flag">${esc(flag)}</span><span class="bn">${esc(b)}</span><span class="bc">da scoprire</span></div>`;
+                 : `<div class="brand locked"><span class="lock">${IC.lock}</span><span class="flag">${esc(flag)}</span><span class="bn">${esc(b)}</span><span class="bc">Da scoprire</span></div>`;
       }).join('')}
     </div>`;
 }
@@ -730,10 +936,10 @@ function renderBrand(name) {
   setChrome({ title: name, back: true, tab: 'dex' });
   const byModel = new Map();
   for (const s of list) { const k = norm(s.data.model); if (!byModel.has(k)) byModel.set(k, []); byModel.get(k).push(s); }
-  view.innerHTML = `<p class="muted small" style="margin-bottom:12px">${byModel.size} modelli · ${list.length} avvistamenti</p>
+  view.innerHTML = `<p class="eyebrow" style="margin-bottom:14px">${byModel.size} ${byModel.size === 1 ? 'modello' : 'modelli'} · ${list.length} avvistamenti</p>
     <div class="grid">${[...byModel.values()].map(arr => {
       const best = arr.slice().sort((a, b) => (b.data.rarity_score || 0) - (a.data.rarity_score || 0))[0];
-      return tileHTML(best).replace('<div class="sub">', `<div class="sub">${arr.length > 1 ? `×${arr.length} · ` : ''}`);
+      return tileHTML(best, { count: arr.length });
     }).join('')}</div>`;
 }
 
@@ -741,30 +947,38 @@ function renderProfile() {
   setChrome({ title: 'Profilo', tab: 'profile' });
   const st = computeStats(), set = Settings.get();
   view.innerHTML = `
-    <div class="card level-card">
-      <div class="level-ring" style="background:conic-gradient(var(--accent) ${st.levelProgress * 360}deg, var(--surface-2) 0)">
-        <div class="level-ring" style="width:52px;height:52px;background:var(--surface)">${st.level}</div></div>
-      <div class="grow"><b style="font-size:18px">Livello ${st.level}</b>
-        <div class="muted small">${st.xp} XP · prossimo livello a ${st.nextLvlXp} XP</div>
-        <div class="muted small">${st.unlocked.length}/${ACHIEVEMENTS.length} traguardi · ${st.count} auto</div></div>
+    <div class="card profile-hero">
+      <div class="ring" style="${ringStyle(st.levelProgress)}"><div><b>${st.level}</b><small>LIVELLO</small></div></div>
+      <div class="grow">
+        <div style="font-family:var(--display);font-size:28px;font-weight:800;text-transform:uppercase;line-height:1">Spotter</div>
+        <div class="small muted" style="margin-top:4px">${num(st.xp)} XP · prossimo livello a ${num(st.nextLvlXp)}</div>
+        <div class="xpbar" style="margin-top:10px"><i style="width:${st.levelProgress * 100}%"></i></div>
+        <div class="small muted" style="margin-top:8px">${st.unlocked.length}/${ACHIEVEMENTS.length} traguardi · ${st.count} auto</div>
+      </div>
     </div>
 
     <section class="section">
-      <div class="section-head"><h2>Traguardi</h2></div>
-      <div class="ach">${ACHIEVEMENTS.map(a => `<div class="${st.unlocked.includes(a.id) ? 'got' : ''}"><b>${esc(a.name)}</b><span>${esc(a.desc)}</span></div>`).join('')}</div>
+      <div class="section-head"><h2>Traguardi</h2><span class="small muted">+${ACH_XP} XP ciascuno</span></div>
+      <div class="ach">${ACHIEVEMENTS.map(a => {
+        const got = st.unlocked.includes(a.id);
+        return `<div class="${got ? 'got' : ''}"><span class="ai">${got ? IC.trophy : IC.lock}</span><span><b>${esc(a.name)}</b><span>${esc(a.desc)}</span></span></div>`;
+      }).join('')}</div>
     </section>
 
     <section class="section">
       <div class="section-head"><h2>Riconoscimento AI</h2></div>
       <div class="card">
-        <p class="small muted" style="margin-bottom:12px">${activeKey(set) ? `Servizio attivo: ${providerName(set)} ✓` : set.demo ? 'Stai usando la modalità demo.' : 'Nessuna chiave configurata.'}</p>
+        <div class="row" style="margin-bottom:14px">
+          <span class="gem" style="--rc:${activeKey(set) ? 'var(--ok)' : set.demo ? 'var(--r-legend)' : 'var(--danger)'}"></span>
+          <span class="small">${activeKey(set) ? `Servizio attivo: <b>${providerName(set)}</b>` : set.demo ? 'Stai usando la modalità demo.' : 'Nessuna chiave configurata.'}</span>
+        </div>
         <button class="btn primary block" id="keyBtn">${activeKey(set) ? 'Cambia servizio o chiave' : 'Configura la chiave gratuita'}</button>
       </div>
     </section>
 
     <section class="section">
       <div class="section-head"><h2>Impostazioni</h2></div>
-      <div class="card" style="padding-top:4px;padding-bottom:4px">
+      <div class="card settings-list">
         <label class="switch-row"><span>Salva posizione degli avvistamenti</span>
           <span class="switch"><input type="checkbox" id="locToggle" ${set.saveLocation ? 'checked' : ''}><i></i></span></label>
         <label class="switch-row"><span>Modalità demo (senza AI)</span>
@@ -774,14 +988,16 @@ function renderProfile() {
 
     <section class="section">
       <div class="section-head"><h2>Dati</h2></div>
-      <div style="display:grid;gap:8px">
-        <button class="btn block" id="exportBtn">Esporta backup</button>
-        <button class="btn block" id="importBtn">Importa backup</button>
-        <button class="btn danger block" id="wipeBtn">Cancella tutto il garage</button>
+      <div class="danger-zone">
+        <div class="btn-row">
+          <button class="btn" id="exportBtn">Esporta backup</button>
+          <button class="btn" id="importBtn">Importa backup</button>
+        </div>
+        <button class="btn ghost danger block" id="wipeBtn">${IC.trash} Cancella tutto il garage</button>
       </div>
-      <p class="small muted" style="margin-top:10px;line-height:1.5">Le auto e le foto restano solo su questo telefono. Fai un backup ogni tanto: se cancelli i dati di Safari o rimuovi l'app dalla Home, il garage va perso.</p>
+      <p class="small muted" style="margin-top:12px;line-height:1.5">Le auto e le foto restano solo su questo telefono. Fai un backup ogni tanto: se cancelli i dati di Safari o rimuovi l'app dalla Home, il garage va perso.</p>
     </section>
-    <p class="small muted" style="text-align:center;margin-top:26px">Spotto · gratuita, senza account, senza pubblicità</p>`;
+    <p class="small muted" style="text-align:center;margin-top:28px"><span class="wordmark" style="font-size:18px">Spot<i>to</i></span><br>gratuita · senza account · senza pubblicità</p>`;
   $('#keyBtn').onclick = openKeySheet;
   $('#locToggle').onchange = e => {
     Settings.set({ saveLocation: e.target.checked });
@@ -954,20 +1170,26 @@ function fitText(g, text, x, y, maxW, size) {
 
 /* ---------- Benvenuto ---------- */
 function renderWelcome() {
-  setChrome({ title: 'Benvenuto', tab: 'scan' });
+  setChrome({ brand: true, tab: 'scan' });
   view.innerHTML = `
-    <section class="hero-scan">
-      <h2 style="font-size:28px">Ogni auto per strada è una carta da collezionare.</h2>
-      <p class="muted" style="margin-top:8px;line-height:1.5">Fotografa un'auto e Spotto riconosce marca, modello e generazione, stima valore, potenza e rarità, e la aggiunge al tuo garage. Completa il Dex, sali di livello, sblocca i traguardi.</p>
-      <div style="display:grid;gap:10px;margin-top:20px">
+    <section class="hero">
+      <div class="viewfinder">
+        <i class="corner tl"></i><i class="corner tr"></i><i class="corner bl"></i><i class="corner br"></i>
+        ${CAR_OUTLINE}
+        <div class="sweep"></div>
+        <div class="hud">BENVENUTO</div>
+      </div>
+      <h2>Ogni auto per strada è una <em>carta</em> da collezionare.</h2>
+      <p class="muted">Fotografa un'auto: Spotto riconosce marca, modello e generazione, stima valore, potenza e rarità e la aggiunge al tuo garage. Completa il Dex, sali di livello, sblocca i traguardi.</p>
+      <div style="display:grid;gap:10px;margin-top:20px;position:relative">
         <button class="btn primary block" id="wKey">Attiva il riconoscimento gratuito</button>
         <button class="btn block" id="wDemo">Esplora in modalità demo</button>
       </div>
     </section>
     <div class="quick-stats">
-      <div class="stat"><b>Gratis</b><span>Nessun abbonamento</span></div>
+      <div class="stat"><b>Gratis</b><span>Niente abbonamenti</span></div>
       <div class="stat"><b>Privata</b><span>Dati sul telefono</span></div>
-      <div class="stat"><b>5</b><span>Livelli di rarità</span></div>
+      <div class="stat"><b>5</b><span>Rarità</span></div>
     </div>`;
   $('#wKey').onclick = openKeySheet;
   $('#wDemo').onclick = () => { Settings.set({ demo: true, onboarded: true }); route(); };
@@ -975,6 +1197,7 @@ function renderWelcome() {
 
 /* ---------- Router ---------- */
 function route() {
+  draft = null;
   $('#overlay').innerHTML = '';
   const h = location.hash.replace(/^#\/?/, '');
   const [page, arg] = h.split('/');
@@ -992,8 +1215,9 @@ function route() {
 
 /* ---------- Avvio ---------- */
 $('#backBtn').onclick = () => history.length > 1 ? history.back() : (location.hash = '#/garage');
-$('#cameraInput').onchange = e => { handleFile(e.target.files[0]); e.target.value = ''; };
-$('#galleryInput').onchange = e => { handleFile(e.target.files[0]); e.target.value = ''; };
+$('#shutterBtn').onclick = () => { if (!needKey()) $('#cameraInput').click(); };
+$('#cameraInput').onchange = e => { handleFiles(e.target.files); e.target.value = ''; };
+$('#galleryInput').onchange = e => { handleFiles(e.target.files); e.target.value = ''; };
 $('#importInput').onchange = e => { if (e.target.files[0]) importBackup(e.target.files[0]); e.target.value = ''; };
 window.addEventListener('hashchange', route);
 
